@@ -1,7 +1,7 @@
 <!DOCTYPE html>
 <html>
 <head>
-    <title>Magnolia ReferralFinder v1.2</title>
+    <title>Magnolia ReferralFinder v1.3</title>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <script src="https://live.zwidgets.com/js-sdk/1.2/ZohoEmbededAppSDK.min.js"></script>
@@ -51,7 +51,7 @@
             font-size: 14px;
             font-weight: 500;
         }
-        input {
+        input, select {
             padding: 10px 14px;
             border: 1px solid #e2e8f0;
             border-radius: 6px;
@@ -59,7 +59,8 @@
             transition: all 0.2s;
             outline: none;
         }
-        input:focus {
+        select { background: #fff; }
+        input:focus, select:focus {
             border-color: #3182ce;
             box-shadow: 0 0 0 3px rgba(49, 130, 206, 0.1);
         }
@@ -218,6 +219,18 @@
                 <label>Adjuster Name</label>
                 <input type="text" id="adjuster_name" placeholder="Enter Adjuster Name">
             </div>
+            <div class="field-group">
+                <label>Service Requested</label>
+                <select id="request_type"><option value="">Any</option></select>
+            </div>
+            <div class="field-group">
+                <label>Show</label>
+                <select id="status_scope">
+                    <option value="open" selected>Open referrals</option>
+                    <option value="closed">Closed referrals</option>
+                    <option value="all">Open and closed</option>
+                </select>
+            </div>
         </div>
 
         <div class="button-group">
@@ -229,7 +242,19 @@
     </div>
 
     <script>
-        // === ReferralFinder v1.2 ===
+        // === ReferralFinder v1.3 ===
+        // Changes vs v1.2 (2026-12-05):
+        //   - New search box: Service Requested (the Request_Type pick list). Its
+        //     choices are read from Zoho, so new values appear automatically.
+        //   - New "Show" choice: Open referrals (default), Closed referrals, or All.
+        //     A referral is closed when Referral_Status is exactly "Closed"; any
+        //     other status, including a blank one, counts as open.
+        //   - Results columns are now: Claimant Name, Service Requested, DOB,
+        //     Status, Action. The Referral ID moves to the line beneath each
+        //     result, beside Payer and Adjuster. The separate Claim # column is
+        //     removed because the claim number is part of the referral name.
+        //
+        // === ReferralFinder v1.2 (notes kept for history) ===
         // Changes vs v1.1 (2026-12-05):
         //   - SSN (last 4) and Date of Birth searches now look on the Claimants
         //     record, where those values live, and then find the referrals
@@ -270,14 +295,54 @@
         const CLAIMANT_SSN_FIELD = 'SSN_Last_4';           // on Claimants: last four digits of the SSN
         const CLAIMANT_DOB_FIELD = 'Date_of_Birth';        // on Claimants: date of birth
         // ------------------------------------------------------------------------------------
+        const REQUEST_TYPE_FIELD = 'Request_Type';         // on the referral: Service Requested (pick list)
+        const STATUS_FIELD       = 'Referral_Status';      // on the referral: status
+        const CLOSED_VALUE       = 'Closed';               // the one status value that means closed
         const RESULT_LIMIT = 50;   // rows shown per search
         const IN_LIST_MAX  = 50;   // most record ids passed to one "in (...)" condition
         const DEBUG = false;       // set true only while diagnosing on practice records
 
-        function log(msg) { if (DEBUG) console.log('[ReferralFinder v1.2]', msg); }
+        function log(msg) { if (DEBUG) console.log('[ReferralFinder v1.3]', msg); }
+
+        // v1.3: true when the Service Requested box had to fall back to free text.
+        let requestTypeIsText = false;
+
+        // v1.3: fill the Service Requested drop-down from Zoho's own list of values.
+        // If that list cannot be read, the box becomes a free-text search instead.
+        async function loadRequestTypes() {
+            const select = document.getElementById('request_type');
+            try {
+                const meta = await ZOHO.CRM.META.getFields({ Entity: 'Deals' });
+                const fields = (meta && meta.fields) ? meta.fields : [];
+                const field = fields.filter(function (f) { return f.api_name === REQUEST_TYPE_FIELD; })[0];
+                const values = (field && field.pick_list_values) ? field.pick_list_values : [];
+                let added = 0;
+                values.forEach(function (v) {
+                    const actual = v.actual_value || v.display_value;
+                    if (!actual || actual === '-None-') return;
+                    const opt = document.createElement('option');
+                    opt.value = actual;
+                    opt.textContent = v.display_value || actual;
+                    select.appendChild(opt);
+                    added++;
+                });
+                if (added === 0) throw new Error('no pick list values');
+                log('Loaded ' + added + ' Service Requested value(s)');
+            } catch (e) {
+                log('Could not load Service Requested values; using a text box');
+                requestTypeIsText = true;
+                const input = document.createElement('input');
+                input.type = 'text';
+                input.id = 'request_type';
+                input.placeholder = 'Enter Service Requested';
+                input.addEventListener('keypress', function (ev) { if (ev.key === 'Enter') searchReferrals(); });
+                select.parentNode.replaceChild(input, select);
+            }
+        }
 
         ZOHO.embeddedApp.init().then(function(){
             log("Widget loaded");
+            loadRequestTypes();
         });
 
         document.querySelectorAll('input').forEach(function(input) {
@@ -290,6 +355,11 @@
             document.querySelectorAll('input').forEach(function(input) {
                 input.value = '';
             });
+            // v1.3: put the two drop-downs back to their defaults.
+            const rt = document.getElementById('request_type');
+            if (rt) rt.value = '';
+            const scope = document.getElementById('status_scope');
+            if (scope) scope.value = 'open';
             const resultsDiv = document.getElementById('results');
             resultsDiv.style.display = 'none';
             resultsDiv.innerHTML = '';
@@ -482,8 +552,11 @@
                 'SSN': document.getElementById('ssn').value,
                 'Claimant_DOB': document.getElementById('claimant_dob').value,
                 'payer_name': document.getElementById('payer_name').value,
-                'adjuster_name': document.getElementById('adjuster_name').value
+                'adjuster_name': document.getElementById('adjuster_name').value,
+                'request_type': document.getElementById('request_type').value
             };
+            // v1.3: open / closed / all. Not a search term by itself.
+            const statusScope = document.getElementById('status_scope').value || 'open';
             log('Search started');
 
             // v1.2: the SSN box takes exactly four digits.
@@ -541,6 +614,21 @@
                 if (criteria['Deal_Name']) conditions.push("(Deal_Name like '%" + sanitize(criteria['Deal_Name']) + "%')");
                 if (criteria['Claim_Number']) conditions.push("(Claim_Number like '%" + sanitize(criteria['Claim_Number']) + "%')");
                 if (criteria['Referral_Number']) conditions.push("(Referral_Number like '%" + sanitize(criteria['Referral_Number']) + "%')");
+                if (criteria['request_type'] && criteria['request_type'].trim()) {
+                    const rt = sanitize(criteria['request_type']);
+                    conditions.push(requestTypeIsText
+                        ? "(" + REQUEST_TYPE_FIELD + " like '%" + rt + "%')"
+                        : "(" + REQUEST_TYPE_FIELD + " = '" + rt + "')");
+                }
+                // v1.3: only "Closed" is closed; every other status, and a blank one, is open.
+                // Kept apart from the other conditions so the search can fall back to
+                // filtering in the browser if Zoho rejects the status condition.
+                let statusCondition = '';
+                if (statusScope === 'open') {
+                    statusCondition = "(" + STATUS_FIELD + " != '" + CLOSED_VALUE + "' or " + STATUS_FIELD + " is null)";
+                } else if (statusScope === 'closed') {
+                    statusCondition = "(" + STATUS_FIELD + " = '" + CLOSED_VALUE + "')";
+                }
                 if (claimantResult.hadTerm) {
                     const idList = claimantResult.ids.map(id => "'" + id + "'").join(',');
                     conditions.push("(" + CLAIMANT_LOOKUP + " in (" + idList + "))");
@@ -555,27 +643,43 @@
                     conditions.push("(Contact_Name in (" + idList + "))");
                 }
 
-                const buildSelect = function (withClaimant) {
+                const buildSelect = function (withClaimant, withStatus) {
+                    const all = (withStatus && statusCondition) ? conditions.concat([statusCondition]) : conditions;
                     return 'select Deal_Name, Referral_Number, Claim_Number, ' +
                         (withClaimant ? CLAIMANT_LOOKUP + ', ' : '') +
-                        'Referral_Status, Account_Name, Contact_Name, id ' +
-                        'from Deals where ' + conditions.join(' and ') + ' limit ' + RESULT_LIMIT;
+                        REQUEST_TYPE_FIELD + ', ' + STATUS_FIELD + ', Account_Name, Contact_Name, id ' +
+                        'from Deals' + (all.length ? ' where ' + all.join(' and ') : '') + ' limit ' + RESULT_LIMIT;
                 };
-                let selectQuery = buildSelect(true);
-                log('Step 2 query (Deals): ' + selectQuery);
 
-                // v1.2: if Zoho rejects the claimant lookup in the column list, run the
-                // search without it so name, claim number and other searches still work.
-                // The DOB column then shows "-". Not possible when the search itself is
-                // by SSN or DOB, because that needs the claimant lookup.
-                let data;
-                try {
-                    data = await ZOHO.CRM.API.coql({ select_query: selectQuery });
-                } catch (firstError) {
-                    if (claimantResult.hadTerm) throw firstError;
-                    log('Step 2 failed with the claimant column; retrying without it');
-                    selectQuery = buildSelect(false);
-                    data = await ZOHO.CRM.API.coql({ select_query: selectQuery });
+                // Try the full query first. If Zoho rejects it, fall back in two steps so
+                // a search never fails outright: first drop the claimant column (the DOB
+                // column then shows "-"), then drop the status condition and apply the
+                // open / closed choice in the browser instead.
+                const attempts = [[true, true]];
+                if (!claimantResult.hadTerm) attempts.push([false, true]);
+                if (statusCondition && conditions.length > 0) {
+                    attempts.push([true, false]);
+                    if (!claimantResult.hadTerm) attempts.push([false, false]);
+                }
+                let data = null, lastError = null, statusAppliedByZoho = true;
+                for (let a = 0; a < attempts.length; a++) {
+                    const selectQuery = buildSelect(attempts[a][0], attempts[a][1]);
+                    log('Step 2 query (Deals), attempt ' + (a + 1) + ': ' + selectQuery);
+                    try {
+                        data = await ZOHO.CRM.API.coql({ select_query: selectQuery });
+                        statusAppliedByZoho = attempts[a][1];
+                        lastError = null;
+                        break;
+                    } catch (e) {
+                        lastError = e;
+                    }
+                }
+                if (lastError) throw lastError;
+                if (!statusAppliedByZoho && statusCondition && data && data.data) {
+                    data.data = data.data.filter(function (r) {
+                        const isClosed = (r[STATUS_FIELD] === CLOSED_VALUE);
+                        return statusScope === 'closed' ? isClosed : !isClosed;
+                    });
                 }
                 log('Step 2 returned ' + (data.data ? data.data.length : 0) + ' Deal(s)');
 
@@ -587,7 +691,9 @@
                         (adjusterResult.hadTerm && adjusterResult.ids.length > IN_LIST_MAX);
                     displayResults(data.data, tooBroad);
                 } else {
-                    showError('No referrals found matching your criteria.');
+                    showError(statusScope === 'open'
+                        ? 'No open referrals match your search. To include closed referrals, change "Show" and search again.'
+                        : 'No referrals found matching your criteria.');
                 }
             } catch (error) {
                 log('Search failed: ' + JSON.stringify(error));
@@ -620,10 +726,9 @@
                 html += '<div class="result-count">Only the first ' + RESULT_LIMIT + ' matches are shown, and some may be missing. Add another search term to narrow it down.</div>';
             }
             html += '<table><thead><tr>' +
-                '<th>Referral ID</th>' +
                 '<th>Claimant Name</th>' +
+                '<th>Service Requested</th>' +
                 '<th>DOB</th>' +
-                '<th>Claim #</th>' +
                 '<th>Status</th>' +
                 '<th>Action</th>' +
                 '</tr></thead><tbody>';
@@ -634,7 +739,8 @@
                 let rID = record.Referral_Number || '-';
                 let cNum = record.Claim_Number || '-';
                 let dob = formatDob(claimantDobById.get(lookupRawId(record[CLAIMANT_LOOKUP])));
-                let status = record.Referral_Status || '-';
+                let status = record[STATUS_FIELD] || '-';
+                let service = record[REQUEST_TYPE_FIELD] || '-';
                 let recordId = record.id;
                 let payerName = lookupName(record.Account_Name, accountNameById) || '(none)';
                 let adjusterName = lookupName(record.Contact_Name, contactNameById) || '(none)';
@@ -648,15 +754,16 @@
                 // Style 2: primary row carries the existing columns; secondary row
                 // spans full width below it with Payer and Adjuster.
                 html += '<tr class="primary-row">' +
-                    '<td><strong>' + escapeHtml(rID) + '</strong></td>' +
-                    '<td>' + escapeHtml(rName) + '</td>' +
+                    '<td><strong>' + escapeHtml(rName) + '</strong></td>' +
+                    '<td>' + escapeHtml(service) + '</td>' +
                     '<td>' + escapeHtml(dob) + '</td>' +
-                    '<td>' + escapeHtml(cNum) + '</td>' +
                     '<td><span class="status-badge ' + statusClass + '">' + escapeHtml(status) + '</span></td>' +
                     '<td><button class="btn-open" onclick="openRecord(\'' + recordId + '\')">Open Case ↗️</button></td>' +
                     '</tr>';
                 html += '<tr class="secondary-row">' +
-                    '<td colspan="6">' +
+                    '<td colspan="5">' +
+                    '<span class="label">Referral ID:</span> ' + escapeHtml(rID) +
+                    '<span class="sep">·</span>' +
                     '<span class="label">Payer:</span> ' + escapeHtml(payerName) +
                     '<span class="sep">·</span>' +
                     '<span class="label">Adjuster:</span> ' + escapeHtml(adjusterName) +
