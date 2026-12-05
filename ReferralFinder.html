@@ -1,7 +1,7 @@
 <!DOCTYPE html>
 <html>
 <head>
-    <title>Magnolia ReferralFinder v1.1</title>
+    <title>Magnolia ReferralFinder v1.2</title>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <script src="https://live.zwidgets.com/js-sdk/1.2/ZohoEmbededAppSDK.min.js"></script>
@@ -229,7 +229,21 @@
     </div>
 
     <script>
-        // === ReferralFinder v1.1 ===
+        // === ReferralFinder v1.2 ===
+        // Changes vs v1.1 (2026-12-05):
+        //   - SSN (last 4) and Date of Birth searches now look on the Claimants
+        //     record, where those values live, and then find the referrals
+        //     linked to the matching claimants. v1.1 looked for them on the
+        //     referral itself and always found nothing.
+        //   - The DOB column is filled from the Claimants record.
+        //   - Duplicate "Open Case" button removed.
+        //   - Quote escaping corrected to the doubled single quote COQL expects.
+        //   - Diagnostic logging is off unless DEBUG is true, so search terms
+        //     are no longer written to the browser console.
+        //   - A notice appears when results reach the 50-row limit.
+        //   - Status colours follow the status text instead of fixed names.
+        //
+        // === ReferralFinder v1.1 (notes kept for history) ===
         // Implements spec from ReferralFinder-CHECKLIST.md (verified 2026-04-29).
         //
         // Fixes vs v1.0:
@@ -250,7 +264,17 @@
         //
         // Side-bugs from v1.0 still retained per Option A scope (Section 12).
 
-        function log(msg) { console.log('[ReferralFinder v1.1]', msg); }
+        // ---------- CONFIRM against Setup > Developer Hub > APIs and SDKs > API Names ----------
+        const CLAIMANTS_MODULE   = 'Claimants';            // module API name
+        const CLAIMANT_LOOKUP    = 'Claimant_Last_First';  // lookup on the referral pointing to the claimant
+        const CLAIMANT_SSN_FIELD = 'SSN_Last_4';           // on Claimants: last four digits of the SSN
+        const CLAIMANT_DOB_FIELD = 'Date_of_Birth';        // on Claimants: date of birth
+        // ------------------------------------------------------------------------------------
+        const RESULT_LIMIT = 50;   // rows shown per search
+        const IN_LIST_MAX  = 50;   // most record ids passed to one "in (...)" condition
+        const DEBUG = false;       // set true only while diagnosing on practice records
+
+        function log(msg) { if (DEBUG) console.log('[ReferralFinder v1.2]', msg); }
 
         ZOHO.embeddedApp.init().then(function(){
             log("Widget loaded");
@@ -272,10 +296,9 @@
         }
 
         // Quirk 11.3: COQL escape syntax is doubled single quote (O''Brien).
-        // The current sanitize() uses backslash-escaping which COQL does not
-        // recognize. Per Section 12.3, this is retained from baseline for v1.0.
+        // v1.2: sanitize() now uses that form.
         function sanitize(value) {
-            return value.replace(/'/g, "\\'").trim();
+            return value.replace(/'/g, "''").trim();
         }
 
         // --- Two-step Lookup query helpers (Section 6.2) ---
@@ -338,6 +361,38 @@
             return { ids: records.map(r => r.id), hadTerm: true };
         }
 
+        // v1.2: Claimant id -> date of birth (yyyy-mm-dd), filled by the claimant
+        // search and by the backfill after results come back.
+        const claimantDobById = new Map();
+
+        // v1.2: find claimants by SSN last four and/or date of birth.
+        async function resolveClaimantIds(ssnLast4, dob) {
+            const hasSsn = !!(ssnLast4 && ssnLast4.trim());
+            const hasDob = !!(dob && dob.trim());
+            if (!hasSsn && !hasDob) return { ids: null, hadTerm: false, truncated: false };
+            const clauses = [];
+            if (hasSsn) clauses.push("(" + CLAIMANT_SSN_FIELD + " = '" + sanitize(ssnLast4) + "')");
+            if (hasDob) clauses.push("(" + CLAIMANT_DOB_FIELD + " = '" + sanitize(dob) + "')");
+            const query = "select id, " + CLAIMANT_DOB_FIELD + " from " + CLAIMANTS_MODULE +
+                " where " + clauses.join(' and ') + " limit 200";
+            log('Step 1 query (Claimants): ' + query);
+            const resp = await ZOHO.CRM.API.coql({ select_query: query });
+            const records = resp.data || [];
+            log('Step 1 returned ' + records.length + ' Claimant(s)');
+            records.forEach(r => {
+                if (r.id && r[CLAIMANT_DOB_FIELD]) claimantDobById.set(r.id, r[CLAIMANT_DOB_FIELD]);
+            });
+            const ids = records.map(r => r.id);
+            return { ids: ids.slice(0, IN_LIST_MAX), hadTerm: true, truncated: ids.length > IN_LIST_MAX };
+        }
+
+        // v1.2: yyyy-mm-dd -> mm/dd/yyyy for display.
+        function formatDob(value) {
+            if (!value) return '-';
+            const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(String(value));
+            return m ? (m[2] + '/' + m[3] + '/' + m[1]) : String(value);
+        }
+
         // After step 2 returns results, fill in any Lookup display names that
         // weren't already resolved during step 1. This handles the case where
         // the user didn't search by Payer/Adjuster — we still want to show
@@ -382,6 +437,28 @@
                 );
             }
             if (tasks.length > 0) await Promise.all(tasks);
+
+            // v1.2: dates of birth for the claimants on these referrals. A failure
+            // here must not hide the results, so it is caught and the column shows "-".
+            const claimantIdsToFetch = new Set();
+            records.forEach(r => {
+                const clmId = lookupRawId(r[CLAIMANT_LOOKUP]);
+                if (clmId && !claimantDobById.has(clmId)) claimantIdsToFetch.add(clmId);
+            });
+            if (claimantIdsToFetch.size > 0) {
+                try {
+                    const ids = Array.from(claimantIdsToFetch).slice(0, IN_LIST_MAX).map(id => "'" + id + "'").join(',');
+                    const q = "select id, " + CLAIMANT_DOB_FIELD + " from " + CLAIMANTS_MODULE +
+                        " where id in (" + ids + ") limit 200";
+                    log('Backfill query (Claimants): ' + q);
+                    const resp = await ZOHO.CRM.API.coql({ select_query: q });
+                    (resp.data || []).forEach(r => {
+                        if (r.id && r[CLAIMANT_DOB_FIELD]) claimantDobById.set(r.id, r[CLAIMANT_DOB_FIELD]);
+                    });
+                } catch (e) {
+                    log('Claimant DOB backfill failed: ' + JSON.stringify(e));
+                }
+            }
         }
 
         // Extract the raw ID from a Lookup field value. COQL may return Lookups
@@ -407,7 +484,14 @@
                 'payer_name': document.getElementById('payer_name').value,
                 'adjuster_name': document.getElementById('adjuster_name').value
             };
-            log('Search criteria: ' + JSON.stringify(criteria));
+            log('Search started');
+
+            // v1.2: the SSN box takes exactly four digits.
+            const ssnValue = (criteria['SSN'] || '').trim();
+            if (ssnValue && !/^\d{4}$/.test(ssnValue)) {
+                showError('Enter exactly four digits in SSN (Last 4).');
+                return;
+            }
 
             const anyValue = Object.values(criteria).some(v => v && v.trim());
             if (!anyValue) {
@@ -421,6 +505,20 @@
                     resolvePayerIds(criteria['payer_name']),
                     resolveAdjusterIds(criteria['adjuster_name'])
                 ]);
+
+                // v1.2: SSN and DOB are matched on the Claimants record.
+                let claimantResult;
+                try {
+                    claimantResult = await resolveClaimantIds(criteria['SSN'], criteria['Claimant_DOB']);
+                } catch (e) {
+                    log('Claimant search failed: ' + JSON.stringify(e));
+                    showError('The SSN / Date of Birth search could not run. Tell your Zoho administrator: the claimant field names in ReferralFinder may need correcting.');
+                    return;
+                }
+                if (claimantResult.hadTerm && (!claimantResult.ids || claimantResult.ids.length === 0)) {
+                    showError('No claimants match that SSN / date of birth.');
+                    return;
+                }
                 log('Payer resolution: hadTerm=' + payerResult.hadTerm +
                     ', idCount=' + (payerResult.ids ? payerResult.ids.length : 0));
                 log('Adjuster resolution: hadTerm=' + adjusterResult.hadTerm +
@@ -443,37 +541,57 @@
                 if (criteria['Deal_Name']) conditions.push("(Deal_Name like '%" + sanitize(criteria['Deal_Name']) + "%')");
                 if (criteria['Claim_Number']) conditions.push("(Claim_Number like '%" + sanitize(criteria['Claim_Number']) + "%')");
                 if (criteria['Referral_Number']) conditions.push("(Referral_Number like '%" + sanitize(criteria['Referral_Number']) + "%')");
-                if (criteria['SSN']) conditions.push("(SSN like '%" + sanitize(criteria['SSN']) + "%')");
-                if (criteria['Claimant_DOB']) conditions.push("(Claimant_DOB = '" + criteria['Claimant_DOB'] + "')");
+                if (claimantResult.hadTerm) {
+                    const idList = claimantResult.ids.map(id => "'" + id + "'").join(',');
+                    conditions.push("(" + CLAIMANT_LOOKUP + " in (" + idList + "))");
+                }
 
                 if (payerResult.hadTerm) {
-                    const idList = payerResult.ids.map(id => "'" + id + "'").join(',');
+                    const idList = payerResult.ids.slice(0, IN_LIST_MAX).map(id => "'" + id + "'").join(',');
                     conditions.push("(Account_Name in (" + idList + "))");
                 }
                 if (adjusterResult.hadTerm) {
-                    const idList = adjusterResult.ids.map(id => "'" + id + "'").join(',');
+                    const idList = adjusterResult.ids.slice(0, IN_LIST_MAX).map(id => "'" + id + "'").join(',');
                     conditions.push("(Contact_Name in (" + idList + "))");
                 }
 
-                const selectQuery =
-                    'select Deal_Name, Referral_Number, Claim_Number, Claimant_DOB, ' +
-                    'Referral_Status, Account_Name, Contact_Name, id ' +
-                    'from Deals where ' + conditions.join(' and ') + ' limit 50';
+                const buildSelect = function (withClaimant) {
+                    return 'select Deal_Name, Referral_Number, Claim_Number, ' +
+                        (withClaimant ? CLAIMANT_LOOKUP + ', ' : '') +
+                        'Referral_Status, Account_Name, Contact_Name, id ' +
+                        'from Deals where ' + conditions.join(' and ') + ' limit ' + RESULT_LIMIT;
+                };
+                let selectQuery = buildSelect(true);
                 log('Step 2 query (Deals): ' + selectQuery);
 
-                const data = await ZOHO.CRM.API.coql({ select_query: selectQuery });
+                // v1.2: if Zoho rejects the claimant lookup in the column list, run the
+                // search without it so name, claim number and other searches still work.
+                // The DOB column then shows "-". Not possible when the search itself is
+                // by SSN or DOB, because that needs the claimant lookup.
+                let data;
+                try {
+                    data = await ZOHO.CRM.API.coql({ select_query: selectQuery });
+                } catch (firstError) {
+                    if (claimantResult.hadTerm) throw firstError;
+                    log('Step 2 failed with the claimant column; retrying without it');
+                    selectQuery = buildSelect(false);
+                    data = await ZOHO.CRM.API.coql({ select_query: selectQuery });
+                }
                 log('Step 2 returned ' + (data.data ? data.data.length : 0) + ' Deal(s)');
 
                 if (data.data && data.data.length > 0) {
                     // v1.1: backfill any Lookup display names not already in the map.
                     await backfillLookupNames(data.data);
-                    displayResults(data.data);
+                    const tooBroad = claimantResult.truncated ||
+                        (payerResult.hadTerm && payerResult.ids.length > IN_LIST_MAX) ||
+                        (adjusterResult.hadTerm && adjusterResult.ids.length > IN_LIST_MAX);
+                    displayResults(data.data, tooBroad);
                 } else {
                     showError('No referrals found matching your criteria.');
                 }
             } catch (error) {
                 log('Search failed: ' + JSON.stringify(error));
-                showError('Search Error: ' + JSON.stringify(error));
+                showError('The search could not be completed. Please try again; if it keeps happening, tell your Zoho administrator.');
             }
         }
 
@@ -496,8 +614,11 @@
                 .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
         }
 
-        function displayResults(records) {
+        function displayResults(records, tooBroad) {
             let html = '<div class="result-count">' + records.length + ' result' + (records.length !== 1 ? 's' : '') + ' found</div>';
+            if (records.length >= RESULT_LIMIT || tooBroad) {
+                html += '<div class="result-count">Only the first ' + RESULT_LIMIT + ' matches are shown, and some may be missing. Add another search term to narrow it down.</div>';
+            }
             html += '<table><thead><tr>' +
                 '<th>Referral ID</th>' +
                 '<th>Claimant Name</th>' +
@@ -512,29 +633,27 @@
                 let rName = record.Deal_Name || '-';
                 let rID = record.Referral_Number || '-';
                 let cNum = record.Claim_Number || '-';
-                let dob = record.Claimant_DOB || '-';
-                let status = record.Referral_Status || 'Active';
+                let dob = formatDob(claimantDobById.get(lookupRawId(record[CLAIMANT_LOOKUP])));
+                let status = record.Referral_Status || '-';
                 let recordId = record.id;
                 let payerName = lookupName(record.Account_Name, accountNameById) || '(none)';
                 let adjusterName = lookupName(record.Contact_Name, contactNameById) || '(none)';
 
-                // Section 12.2: hardcoded status colors don't match real picklist
-                // values; retained from baseline for v1.0.
-                let statusClass = 'status-pending';
-                if (status === 'Closed') statusClass = 'status-closed';
-                if (status === 'Active' || status === 'Approved') statusClass = 'status-active';
+                // v1.2: colour by what the status says, not by fixed names.
+                const statusLower = String(status).toLowerCase();
+                let statusClass = 'status-active';
+                if (statusLower.indexOf('closed') !== -1 || statusLower.indexOf('cancel') !== -1) statusClass = 'status-closed';
+                else if (statusLower === '-' || statusLower.indexOf('new') !== -1 || statusLower.indexOf('intake') !== -1 || statusLower.indexOf('pending') !== -1) statusClass = 'status-pending';
 
                 // Style 2: primary row carries the existing columns; secondary row
                 // spans full width below it with Payer and Adjuster.
-                // Section 12.1: duplicate Open Case button retained from baseline for v1.0.
                 html += '<tr class="primary-row">' +
                     '<td><strong>' + escapeHtml(rID) + '</strong></td>' +
                     '<td>' + escapeHtml(rName) + '</td>' +
                     '<td>' + escapeHtml(dob) + '</td>' +
                     '<td>' + escapeHtml(cNum) + '</td>' +
                     '<td><span class="status-badge ' + statusClass + '">' + escapeHtml(status) + '</span></td>' +
-                    '<td><button class="btn-open" onclick="openRecord(\'' + recordId + '\')">Open Case ↗️</button>' +
-                    '<button class="btn-open" onclick="openRecord(\'' + recordId + '\')" style="margin-left:12px;">Open Case ↗️</button></td>' +
+                    '<td><button class="btn-open" onclick="openRecord(\'' + recordId + '\')">Open Case ↗️</button></td>' +
                     '</tr>';
                 html += '<tr class="secondary-row">' +
                     '<td colspan="6">' +
@@ -557,7 +676,7 @@
                 RecordID: recordId,
                 Target: "_blank"
             }).then(function(data){
-                log('Record Opened: ' + JSON.stringify(data));
+                log('Record opened');
             });
         }
 
